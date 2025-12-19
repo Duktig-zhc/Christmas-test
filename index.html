@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Merry Christmas WebGL - Interactive 3D Experience</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Great+Vibes&family=Inter:wght@300;400;600&display=swap" rel="stylesheet">
+
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "react": "https://esm.sh/react@18.2.0",
+                "react/jsx-runtime": "https://esm.sh/react@18.2.0/jsx-runtime",
+                "react-dom": "https://esm.sh/react-dom@18.2.0",
+                "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+                
+                "three": "https://esm.sh/three@0.160.0",
+                
+                "@react-three/fiber": "https://esm.sh/@react-three/fiber@8.15.12?external=react,react-dom,three",
+                "@react-three/drei": "https://esm.sh/@react-three/drei@9.96.1?external=react,react-dom,three,@react-three/fiber",
+                "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@2.16.0?external=react,react-dom,three,@react-three/fiber",
+                
+                "gsap": "https://esm.sh/gsap@3.12.5",
+                
+                "zustand": "https://esm.sh/zustand@4.5.0?external=react", 
+                
+                "@mediapipe/tasks-vision": "https://esm.sh/@mediapipe/tasks-vision@0.10.9",
+                "uuid": "https://esm.sh/uuid@9.0.1"
+            }
+        }
+    </script>
+
+    <style>
+        body, html { margin: 0; padding: 0; overflow: hidden; background-color: #050505; color: white; font-family: 'Inter', sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        .glass { background: rgba(255, 255, 255, 0.1); backdrop-filter: blur(10px); border: 1px solid rgba(255, 255, 255, 0.2); box-shadow: 0 4px 30px rgba(0, 0, 0, 0.1); }
+        .font-cursive { font-family: 'Great Vibes', cursive; }
+        
+        /* 音乐播放器动画 */
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+        .animate-spin-slow { animation: spin 8s linear infinite; }
+        @keyframes scroll { 0% { transform: translateX(100%); } 100% { transform: translateX(-100%); } }
+        .text-scroll { display: inline-block; white-space: nowrap; animation: scroll 10s linear infinite; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module" data-presets="react">
+        import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import * as THREE from 'three';
+        import { Canvas, useFrame, useThree } from '@react-three/fiber';
+        import { OrbitControls, Stars, Sparkles, PerspectiveCamera, Environment, Float, Text, Image as DreiImage, useTexture } from '@react-three/drei';
+        import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
+        import gsap from 'gsap';
+        import { create } from 'zustand';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- 1. State Management (Zustand) ---
+        const useStore = create((set) => ({
+            phase: 'tree', // tree, blooming, nebula, collapsing
+            gesture: 'None', // None, Open_Palm, Closed_Fist
+            cameraOpen: false,
+            activePhotoIndex: null,
+            
+            setPhase: (phase) => set({ phase }),
+            setGesture: (gesture) => set({ gesture }),
+            setCameraOpen: (cameraOpen) => set({ cameraOpen }),
+            setActivePhotoIndex: (index) => set({ activePhotoIndex: index }),
+        }));
+
+        // --- 2. Data & Assets ---
+        const MUSIC_URL = "https://upload.wikimedia.org/wikipedia/commons/e/e0/Merry_Christmas_Mr_Lawrence_-_Ryuichi_Sakamoto.ogg"; 
+        
+        // 生成24张假照片数据
+        const PHOTOS = Array.from({ length: 24 }).map((_, i) => ({
+            id: i,
+            url: `https://picsum.photos/seed/${i + 100}/400/${Math.random() > 0.5 ? 600 : 300}`,
+            rotation: [0, (i / 24) * Math.PI * 2, 0]
+        }));
+
+        const ORNAMENT_COLORS = ["#D4AF37", "#800020", "#778899", "#B76E79", "#F7E7CE"];
+
+        // --- 3. Components ---
+
+        // 3.1 Hand Tracker Integration
+        const HandTracker = () => {
+            const videoRef = useRef(null);
+            const { setGesture, setPhase, phase, cameraOpen, setCameraOpen } = useStore();
+            const [loaded, setLoaded] = useState(false);
+            const handLandmarkerRef = useRef(null);
+            const lastVideoTimeRef = useRef(-1);
+            const requestRef = useRef();
+
+            useEffect(() => {
+                const initHandLandmarker = async () => {
+                    try {
+                        const vision = await FilesetResolver.forVisionTasks(
+                            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+                        );
+                        handLandmarkerRef.current = await HandLandmarker.createFromOptions(vision, {
+                            baseOptions: {
+                                modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                                delegate: "GPU"
+                            },
+                            runningMode: "VIDEO",
+                            numHands: 1
+                        });
+                        setLoaded(true);
+                        console.log("HandLandmarker loaded");
+                    } catch (error) {
+                        console.error("Failed to load HandLandmarker:", error);
+                    }
+                };
+                initHandLandmarker();
+                
+                return () => {
+                     if (requestRef.current) cancelAnimationFrame(requestRef.current);
+                }
+            }, []);
+
+            const enableCam = async () => {
+                if (!handLandmarkerRef.current) {
+                    alert("模型正在加载中，请稍后(Loading AI Model)...");
+                    return;
+                }
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    if (videoRef.current) {
+                        videoRef.current.srcObject = stream;
+                        videoRef.current.addEventListener("loadeddata", () => {
+                            predictWebcam();
+                        });
+                        setCameraOpen(true);
+                    }
+                } catch (err) {
+                    console.error("Camera Error:", err);
+                    alert("无法开启摄像头。请确保您在本地服务器(localhost)或HTTPS环境下运行此页面。");
+                }
+            };
+
+            const disableCam = () => {
+                 if (videoRef.current && videoRef.current.srcObject) {
+                    videoRef.current.srcObject.getTracks().forEach(track => track.stop());
+                    videoRef.current.srcObject = null;
+                    setCameraOpen(false);
+                    setGesture("None");
+                    if (requestRef.current) cancelAnimationFrame(requestRef.current);
+                }
+            }
+
+            const predictWebcam = async () => {
+                if (!videoRef.current || !handLandmarkerRef.current || !useStore.getState().cameraOpen) return;
+                
+                let startTimeMs = performance.now();
+                if (videoRef.current.currentTime !== lastVideoTimeRef.current) {
+                    lastVideoTimeRef.current = videoRef.current.currentTime;
+                    const results = handLandmarkerRef.current.detectForVideo(videoRef.current, startTimeMs);
+
+                    if (results.gestures.length > 0) {
+                        const categoryName = results.gestures[0][0].categoryName;
+                        const score = results.gestures[0][0].score;
+                        
+                        if(score > 0.5) {
+                            setGesture(categoryName);
+                            handleGestureLogic(categoryName);
+                        }
+                    } else {
+                        setGesture("None");
+                    }
+                }
+                
+                requestRef.current = requestAnimationFrame(predictWebcam);
+            };
+
+            const handleGestureLogic = (gesture) => {
+                const currentPhase = useStore.getState().phase;
+                
+                if (gesture === "Open_Palm") {
+                    if (currentPhase === 'tree') {
+                        setPhase('blooming');
+                    }
+                } else if (gesture === "Closed_Fist") {
+                    if (currentPhase === 'nebula') {
+                        setPhase('collapsing');
+                    }
+                }
+            };
+
+            return (
+                <div className="fixed top-4 right-4 z-50 flex flex-col items-end gap-2">
+                    <button 
+                        onClick={cameraOpen ? disableCam : enableCam}
+                        className="glass px-4 py-2 rounded-full text-xs font-bold hover:bg-white/20 transition-all uppercase tracking-wider text-white"
+                    >
+                        {cameraOpen ? "Close Camera" : "Start Hand Control"}
+                    </button>
+                    
+                    {cameraOpen && (
+                        <div className="glass p-2 rounded-lg relative overflow-hidden w-40 h-32">
+                            <video ref={videoRef} autoPlay playsInline className="w-full h-full object-cover transform scale-x-[-1]" />
+                            <div className="absolute top-1 left-2 text-[10px] font-mono text-green-400">
+                                AI Active
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        // 3.2 Magic Particles (Tree & Nebula System)
+        const MagicParticles = () => {
+            const meshRef = useRef();
+            const { phase, setPhase } = useStore();
+            const count = 5000;
+            const dummy = useMemo(() => new THREE.Object3D(), []);
+            
+            const treePositions = useMemo(() => {
+                const pos = new Float32Array(count * 3);
+                for (let i = 0; i < count; i++) {
+                    const r = Math.random() * 5;
+                    const theta = Math.random() * Math.PI * 2;
+                    const y = (Math.random() * 10) - 5;
+                    const coneFactor = (1 - (y + 5) / 10); 
+                    const x = r * coneFactor * Math.cos(theta);
+                    const z = r * coneFactor * Math.sin(theta);
+                    pos[i*3] = x;
+                    pos[i*3+1] = y;
+                    pos[i*3+2] = z;
+                }
+                return pos;
+            }, []);
+
+            const nebulaPositions = useMemo(() => {
+                const pos = new Float32Array(count * 3);
+                for (let i = 0; i < count; i++) {
+                    const radius = 10 + Math.random() * 5;
+                    const theta = Math.random() * Math.PI * 2;
+                    const y = (Math.random() - 0.5) * 3;
+                    pos[i*3] = radius * Math.cos(theta);
+                    pos[i*3+1] = y + Math.sin(theta * 3) * 2;
+                    pos[i*3+2] = radius * Math.sin(theta);
+                }
+                return pos;
+            }, []);
+
+            const anim = useRef({ progress: 0 }); 
+
+            useEffect(() => {
+                if (phase === 'blooming') {
+                    gsap.to(anim.current, {
+                        progress: 1,
+                        duration: 2.5,
+                        ease: "power3.out",
+                        onComplete: () => setPhase('nebula')
+                    });
+                } else if (phase === 'collapsing') {
+                    gsap.to(anim.current, {
+                        progress: 0,
+                        duration: 2,
+                        ease: "power2.inOut",
+                        onComplete: () => setPhase('tree')
+                    });
+                }
+            }, [phase, setPhase]);
+
+            useFrame((state) => {
+                if (!meshRef.current) return;
+                
+                const t = state.clock.getElapsedTime();
+                const mouse = state.pointer;
+                const isHovering = phase === 'tree';
+
+                for (let i = 0; i < count; i++) {
+                    const tx = treePositions[i*3];
+                    const ty = treePositions[i*3+1];
+                    const tz = treePositions[i*3+2];
+                    
+                    const nx = nebulaPositions[i*3];
+                    const ny = nebulaPositions[i*3+1];
+                    const nz = nebulaPositions[i*3+2];
+
+                    let x = THREE.MathUtils.lerp(tx, nx, anim.current.progress);
+                    let y = THREE.MathUtils.lerp(ty, ny, anim.current.progress);
+                    let z = THREE.MathUtils.lerp(tz, nz, anim.current.progress);
+
+                    if (isHovering && anim.current.progress < 0.1) {
+                        const dist = Math.sqrt((x - mouse.x * 10)**2 + (y - mouse.y * 10)**2);
+                        if (dist < 2) {
+                            const force = (2 - dist) * 1.5;
+                            x += (x - mouse.x * 10) * force;
+                            z += (z - mouse.y * 10) * force;
+                        }
+                    }
+
+                    if (phase === 'nebula') {
+                        const angle = t * 0.05;
+                        const rx = x * Math.cos(angle) - z * Math.sin(angle);
+                        const rz = x * Math.sin(angle) + z * Math.cos(angle);
+                        x = rx;
+                        z = rz;
+                    }
+
+                    dummy.position.set(x, y, z);
+                    const s = (Math.sin(t * 2 + x) + 1) * 0.03 + 0.02;
+                    dummy.scale.set(s, s, s);
+                    dummy.updateMatrix();
+                    meshRef.current.setMatrixAt(i, dummy.matrix);
+                }
+                meshRef.current.instanceMatrix.needsUpdate = true;
+            });
+
+            return (
+                <instancedMesh ref={meshRef} args={[null, null, count]}>
+                    <dodecahedronGeometry args={[1, 0]} />
+                    <meshStandardMaterial color="#00ff88" emissive="#004422" toneMapped={false} />
+                </instancedMesh>
+            );
+        };
+
+        // 3.3 Ornaments
+        const Ornaments = () => {
+            const { phase } = useStore();
+            const groupRef = useRef();
+            
+            const items = useMemo(() => {
+                const arr = [];
+                for(let i=0; i<50; i++) {
+                    const y = (i / 50) * 10 - 5;
+                    const r = (1 - (y + 5) / 10) * 5;
+                    const theta = i * 0.5;
+                    arr.push({
+                        pos: [r * Math.cos(theta), y, r * Math.sin(theta)],
+                        color: ORNAMENT_COLORS[i % ORNAMENT_COLORS.length]
+                    });
+                }
+                return arr;
+            }, []);
+
+            useFrame((state) => {
+                if(!groupRef.current) return;
+                
+                if (phase !== 'tree' && phase !== 'collapsing') {
+                    groupRef.current.visible = false; 
+                } else {
+                    groupRef.current.visible = true;
+                    groupRef.current.scale.setScalar(phase === 'collapsing' ? 0.1 : 1);
+                }
+            });
+
+            return (
+                <group ref={groupRef}>
+                     {items.map((item, i) => (
+                         <mesh key={i} position={item.pos} castShadow>
+                             <sphereGeometry args={[0.2, 32, 32]} />
+                             <meshStandardMaterial 
+                                color={item.color} 
+                                metalness={0.9} 
+                                roughness={0.1} 
+                                envMapIntensity={1}
+                            />
+                         </mesh>
+                     ))}
+                     <mesh position={[0, 5.2, 0]}>
+                        <dodecahedronGeometry args={[0.5, 0]} />
+                        <meshStandardMaterial color="#FFD700" emissive="#FFD700" emissiveIntensity={2} />
+                     </mesh>
+                </group>
+            );
+        };
+
+        // 3.4 Photo Gallery
+        const PolaroidFrame = ({ url, position, rotation, index }) => {
+            const texture = useTexture(url);
+            const [aspect, setAspect] = useState(1);
+            const groupRef = useRef();
+            const { setActivePhotoIndex, gesture } = useStore();
+            
+            useEffect(() => {
+                if(texture?.image) {
+                    const r = texture.image.width / texture.image.height;
+                    setAspect(r);
+                }
+            }, [texture]);
+
+            const isLandscape = aspect > 1;
+
+            return (
+                <group position={position} rotation={rotation} ref={groupRef}
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        setActivePhotoIndex(index);
+                    }}
+                    onPointerOver={() => document.body.style.cursor = 'pointer'}
+                    onPointerOut={() => document.body.style.cursor = 'auto'}
+                >
+                    <mesh rotation={[0, 0, isLandscape ? Math.PI / 2 : 0]}>
+                        <boxGeometry args={[3, 4, 0.1]} />
+                        <meshStandardMaterial color="#fffff0" roughness={0.8} />
+                    </mesh>
+                    <mesh position={[0, isLandscape ? 0 : 0.5, 0.06]} rotation={[0, 0, isLandscape ? Math.PI / 2 : 0]}>
+                         <planeGeometry args={[2.6, 2.6]} />
+                         <meshBasicMaterial map={texture} />
+                    </mesh>
+                </group>
+            );
+        };
+
+        const Gallery = () => {
+            const { phase, gesture } = useStore();
+            const groupRef = useRef();
+            
+            useFrame((state, delta) => {
+                if (!groupRef.current) return;
+                
+                const visible = phase === 'nebula' || phase === 'blooming';
+                groupRef.current.visible = visible;
+                
+                const scale = phase === 'nebula' ? 1 : 0;
+                groupRef.current.scale.lerp(new THREE.Vector3(scale, scale, scale), 0.05);
+
+                if (phase === 'nebula') {
+                    if (gesture === 'Open_Palm') {
+                        groupRef.current.rotation.y += delta * 0.5;
+                    } else {
+                        groupRef.current.rotation.y += delta * 0.05;
+                    }
+                }
+            });
+
+            return (
+                <group ref={groupRef}>
+                    {PHOTOS.map((photo, i) => {
+                        const angle = (i / 24) * Math.PI * 2;
+                        const radius = 12;
+                        const x = Math.cos(angle) * radius;
+                        const z = Math.sin(angle) * radius;
+                        return (
+                            <Suspense key={i} fallback={null}>
+                                <PolaroidFrame 
+                                    index={i}
+                                    url={photo.url} 
+                                    position={[x, 0, z]} 
+                                    rotation={[0, -angle + Math.PI/2, 0]} 
+                                />
+                            </Suspense>
+                        )
+                    })}
+                </group>
+            );
+        };
+
+        // 3.5 Scene Composition
+        const Scene = () => {
+            const { activePhotoIndex, phase } = useStore();
+            
+            return (
+                <>
+                    <PerspectiveCamera makeDefault position={[0, 0, 18]} fov={50} />
+                    <OrbitControls 
+                        enableZoom={true} 
+                        enablePan={false} 
+                        maxPolarAngle={Math.PI / 1.5}
+                        autoRotate={phase === 'tree'}
+                        autoRotateSpeed={0.5}
+                    />
+
+                    <ambientLight intensity={0.2} />
+                    <pointLight position={[10, 10, 10]} intensity={1} color="#ffaa00" />
+                    <pointLight position={[-10, 5, -10]} intensity={1} color="#0055ff" />
+                    <spotLight position={[0, 15, 0]} angle={0.3} penumbra={1} intensity={2} castShadow />
+
+                    {/* 修复点：将 preset 从 'shanghai' 改为 'city' */}
+                    <Environment preset="city" />
+                    
+                    <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+                    <Sparkles count={200} scale={12} size={2} speed={0.4} opacity={0.5} color="#fff" />
+
+                    <MagicParticles />
+                    <Ornaments />
+                    <Gallery />
+
+                    <EffectComposer disableNormalPass>
+                        <Bloom luminanceThreshold={1} mipmapBlur intensity={1.5} radius={0.4} />
+                        <Vignette eskil={false} offset={0.1} darkness={1.1} />
+                    </EffectComposer>
+                </>
+            );
+        };
+
+        // 3.6 UI Overlay
+        const UI = () => {
+            const { phase, gesture } = useStore();
+            const [isPlaying, setIsPlaying] = useState(false);
+            const audioRef = useRef(null);
+
+            const toggleMusic = () => {
+                if(audioRef.current) {
+                    if(isPlaying) audioRef.current.pause();
+                    else {
+                        audioRef.current.play().catch(e => console.log("Audio play failed interaction needed"));
+                    }
+                    setIsPlaying(!isPlaying);
+                }
+            };
+
+            return (
+                <div className="absolute inset-0 pointer-events-none flex flex-col justify-between p-6">
+                    <div className="flex justify-between items-start pointer-events-auto">
+                        <div className="glass p-4 rounded-xl max-w-xs">
+                            <h3 className="text-gray-300 text-xs uppercase tracking-widest mb-1">Status</h3>
+                            <div className="flex items-center gap-2 mb-2">
+                                <div className={`w-2 h-2 rounded-full ${gesture !== 'None' ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`}></div>
+                                <span className="text-sm font-bold">{gesture === 'None' ? 'No Hand Detected' : gesture.replace('_', ' ')}</span>
+                            </div>
+                            <div className="text-xs text-gray-400 space-y-1">
+                                <p>🎅 <strong>Tree Phase:</strong> Show "Open Palm" to Explode.</p>
+                                <p>🌌 <strong>Nebula Phase:</strong> "Open Palm" to Spin, "Fist" to Reset.</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className={`absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 text-center transition-opacity duration-1000 ${phase === 'tree' ? 'opacity-100' : 'opacity-0'}`}>
+                        <h1 className="font-cursive text-6xl md:text-9xl text-transparent bg-clip-text bg-gradient-to-b from-[#ffd700] to-[#b8860b] drop-shadow-[0_0_10px_rgba(255,215,0,0.5)]">
+                            Merry Christmas
+                        </h1>
+                    </div>
+
+                    <div className="self-center pointer-events-auto mb-4">
+                        <div className="glass px-6 py-3 rounded-full flex items-center gap-4 cursor-pointer hover:bg-white/20 transition-colors" onClick={toggleMusic}>
+                            <div className={`w-8 h-8 rounded-full border border-white/30 flex items-center justify-center ${isPlaying ? 'animate-spin-slow' : ''}`}>
+                                ❄️
+                            </div>
+                            <div className="w-48 overflow-hidden relative h-6">
+                                <div className="absolute whitespace-nowrap text-sm font-light text-scroll w-full">
+                                    Merry Christmas Mr. Lawrence - Ryuichi Sakamoto
+                                </div>
+                            </div>
+                            <div className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-green-400 shadow-[0_0_8px_#4ade80] animate-pulse' : 'bg-red-400'}`}></div>
+                        </div>
+                        <audio ref={audioRef} src={MUSIC_URL} loop />
+                    </div>
+                </div>
+            );
+        };
+
+        // --- 4. Main App ---
+        const App = () => {
+            return (
+                <>
+                    <HandTracker />
+                    <UI />
+                    <div id="canvas-container">
+                        <Canvas shadows dpr={[1, 2]} gl={{ antialias: false, toneMapping: THREE.ReinhardToneMapping, toneMappingExposure: 1.5 }}>
+                            <Suspense fallback={null}>
+                                <Scene />
+                            </Suspense>
+                        </Canvas>
+                    </div>
+                </>
+            );
+        };
+
+        const root = createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
